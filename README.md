@@ -1,7 +1,9 @@
-# Clinical Fee Calculator
+# Ambulance & Clinical Fee Calculator
 
-A configurable web application designed to simplify
-medical transportation and hotel visit fee estimation.
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Visit_Website-beige)](https://celinen196.github.io/Ambulance-fee-calculator/)
+
+A configurable web application designed to automate healthcare
+service fee calculations and simplify operational pricing workflows.
 
 ## Overview
 
