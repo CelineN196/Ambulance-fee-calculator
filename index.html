@@ -1,0 +1,162 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Clinic Fee Calculator</title>
+<style>
+/* ===== Design system ===== */
+:root{--bg:#f7f3ea;--card:#fffdf8;--ink:#2d2b28;--mute:#776d62;--accent:#5d6143;--line:#ded5c6;--err:#a23b32;--ok:#46704a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main,header{max-width:980px;margin:auto;padding:16px}h1{font:400 28px Georgia,serif;margin:0}h2{font:400 19px Georgia,serif;margin:0 0 8px}
+small,.mute{color:var(--mute)}.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 12px;min-height:40px;max-width:100%}
+button{cursor:pointer}.on,.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:18px;margin-bottom:16px;overflow-x:auto}
+.result{border-top:4px solid var(--accent)}label{display:block;margin:10px 0}label input:not([type=checkbox]):not([type=radio]),label select{display:block;width:100%}
+.total{font:400 46px Georgia,serif;color:var(--accent)}.err{color:var(--err)}.ok{color:var(--ok)}
+table{border-collapse:collapse}td,th{padding:4px;text-align:left}td input{width:100px}textarea{width:100%;height:220px}#print{display:none}
+@media print{header,main{display:none}#print{display:block;white-space:pre-wrap;padding:24px}}
+</style></head><body>
+<header><h1>Clinic Fee Calculator</h1><small>Medical transportation and hotel visit estimates</small><nav class="tabs" id="nav"></nav></header>
+<main id="app"></main><pre id="print"></pre>
+<script>
+/* ===== 1. DEFAULT PRICING CONFIGURATION (change built-in prices here) ===== */
+const blank=()=>({fee:null,base:null,rate:null,included:null});
+const DEFAULTS={version:1,currency:"USD",origin:"FMP Da Nang Medical Center",updated:"built-in defaults",
+ hotel:{method:"distanceBands",basis:"roundTrip",inputMode:"roundTrip",bands:[{max:15,work:250,after:317},{max:30,work:346,after:429},{max:null,work:435,after:534}],p:{work:blank(),after:blank()}},
+ ambulance:{method:"perKm",basis:"roundTrip",inputMode:"roundTrip",bands:[{max:null,all:null}],p:{all:{...blank(),rate:8}}},
+ escort:{enabled:true,rate:125},
+ references:[{label:"Within city",value:"$162–$262",note:""},{label:"Hoi An to Vinmec",value:"$250",note:""}]};
+const SERVICES={hotel:{name:"Hotel Visit",cats:{work:"Working hours",after:"After hours"}},ambulance:{name:"Ambulance Transfer",cats:{all:"All hours"}}};
+const BASES={roundTrip:"Round-trip",oneWay:"One-way"},FIELDS={fee:"Fixed fee",base:"Base fee",rate:"Rate per km",included:"Included km"};
+
+/* ===== 2. CALCULATION METHODS (add new ones here: label, formula, fields, calc) ===== */
+const round=n=>Math.round((n+Number.EPSILON)*100)/100;
+const METHODS={
+ fixedFee:{label:"Fixed fee",formula:"Total = fixed fee",fields:["fee"],calc:(km,p,b,c,m)=>[p.fee,"Fixed fee "+m(p.fee)]},
+ distanceBands:{label:"Distance bands",formula:"Total = price of the matching band (upper limit included)",fields:[],calc:(km,p,bands,c,m)=>{const i=bands.findIndex(b=>b.max===null||km<=b.max),min=i?bands[i-1].max:0,hi=bands[i].max;
+  const range=hi===null?(i?"over "+min+" km":"any distance"):(i?"over "+min+" to "+hi+" km":"0 to "+hi+" km");return[bands[i][c],"Band "+range+": "+m(bands[i][c])]}},
+ perKm:{label:"Per kilometre",formula:"Total = billable km × rate",fields:["rate"],calc:(km,p,b,c,m)=>[km*p.rate,km+" km × "+m(p.rate)+"/km = "+m(round(km*p.rate))]},
+ basePlus:{label:"Base fee + all distance",formula:"Total = base fee + billable km × rate",fields:["base","rate"],calc:(km,p,b,c,m)=>[p.base+km*p.rate,m(p.base)+" + "+km+" km × "+m(p.rate)+"/km"]},
+ baseExcess:{label:"Base fee + excess distance",formula:"Total = base fee + km beyond the included distance × rate",fields:["base","included","rate"],calc:(km,p,b,c,m)=>{const x=round(Math.max(0,km-p.included));return[p.base+x*p.rate,m(p.base)+" + "+x+" km beyond "+p.included+" km × "+m(p.rate)+"/km"]}}};
+
+/* ===== 3. VALIDATION ===== */
+const isNum=n=>typeof n==="number"&&Number.isFinite(n)&&n>=0;
+function validate(c){const e=[];try{
+ if(c.version!==1)e.push("Unsupported configuration version.");
+ if(!/^[A-Z]{3}$/.test(c.currency))e.push("Currency must be a 3-letter code, e.g. USD.");
+ if(typeof c.origin!=="string"||!c.origin.trim())e.push("Clinic origin is required.");
+ for(const[s,S]of Object.entries(SERVICES)){const v=c[s],n=S.name+": ";
+  if(!Object.hasOwn(METHODS,v.method)){e.push(n+"unsupported method.");continue}
+  if(!BASES[v.basis]||!BASES[v.inputMode])e.push(n+"invalid distance basis.");
+  if(v.basis==="oneWay"&&v.inputMode==="roundTrip")e.push(n+"one-way billing needs one-way distance entry.");
+  if(v.method==="distanceBands"){let prev=0;v.bands.forEach((b,i)=>{const last=i===v.bands.length-1;
+     if(last?b.max!==null:!(isNum(b.max)&&b.max>prev))e.push(n+"band "+(i+1)+(last?" must have no upper limit (leave blank).":" upper limit must be greater than "+prev+"."));
+     prev=b.max;for(const k in S.cats)if(!isNum(b[k]))e.push(n+"band "+(i+1)+" needs a price ("+S.cats[k]+").")});
+   if(!v.bands.length)e.push(n+"add at least one band.")}
+  for(const k in S.cats)for(const f of METHODS[v.method].fields)if(!isNum(v.p[k][f]))e.push(n+FIELDS[f]+" ("+S.cats[k]+") must be 0 or more.")}
+ if(typeof c.escort.enabled!=="boolean"||!isNum(c.escort.rate))e.push("Doctor escort rate must be 0 or more.");
+ if(!c.references.every(r=>["label","value","note"].every(k=>typeof r[k]==="string")))e.push("Invalid reference entry.");
+}catch(x){e.push("Configuration structure is invalid.")}return e}
+
+/* ===== 4. CALCULATION ENGINE (no page access) ===== */
+const money=(n,cur)=>new Intl.NumberFormat("en-US",{style:"currency",currency:cur}).format(n);
+const parse=t=>String(t).trim()===""?NaN:Number(t);
+function calculate(service,input,cfg){const v=cfg[service],S=SERVICES[service],m=n=>money(n,cfg.currency),d=parse(input.distance),cat=service==="hotel"?input.time:"all";
+ if(!isNum(d))return{error:String(input.distance).trim()===""?"":"Distance must be a number, 0 or more."};
+ const km=round(v.inputMode==="oneWay"&&v.basis==="roundTrip"?d*2:d);
+ const[raw,why]=METHODS[v.method].calc(km,v.p[cat],v.bands,cat,m),fee=round(raw);
+ const lines=[[service==="hotel"?"Visit fee":"Transportation fee",fee,why]];let hours=0;
+ if(service==="ambulance"&&input.escort&&cfg.escort.enabled){hours=parse(input.hours);
+  if(!(isNum(hours)&&hours>0))return{error:"Enter a doctor escort duration greater than 0."};
+  lines.push(["Doctor escort fee",round(hours*cfg.escort.rate),hours+" h × "+m(cfg.escort.rate)+"/h"])}
+ return{service,method:v.method,entered:d,billable:km,cat,hours,lines,total:round(lines.reduce((a,l)=>a+l[1],0)),currency:cfg.currency}}
+function summary(r,cfg){const v=cfg[r.service],m=n=>money(n,r.currency);
+ return["Clinic Fee Estimate","","Service: "+SERVICES[r.service].name,"Origin: "+cfg.origin,
+ "Distance entered ("+BASES[v.inputMode].toLowerCase()+"): "+r.entered+" km","Billable distance ("+BASES[v.basis].toLowerCase()+"): "+r.billable+" km",
+ r.service==="hotel"?"Time: "+SERVICES.hotel.cats[r.cat]+"\nDoctor fee: Included":"Doctor escort: "+(r.hours?r.hours+" h":"No"),
+ ...r.lines.map(l=>l[0]+": "+m(l[1])),"","Estimated total: "+m(r.total),"","Date: "+new Date().toLocaleDateString("en-GB"),"Pricing updated: "+cfg.updated,
+ "Estimate based on the currently configured pricing rules. Confirm applicable charges before issuing a final quotation."].join("\n")}
+
+/* ===== 5. SELF-TESTS (use a copy of the defaults only) ===== */
+function selfTest(){const out=[],t=(name,s,i,want,edit)=>{const c=structuredClone(DEFAULTS);edit&&edit(c);const got=calculate(s,{time:"work",...i},c).total;out.push((got===want?"PASS ":"FAIL ")+name+" → "+got)};
+ [[0,250],[10,250],[15,250],[15.01,346],[20,346],[30,346],[30.01,435],[35,435]].forEach(([d,w])=>t("hotel work "+d,"hotel",{distance:d},w));
+ [[10,317],[20,429],[35,534]].forEach(([d,w])=>t("hotel after "+d,"hotel",{distance:d,time:"after"},w));
+ [[10,0,80],[20,0,160],[20,1,285],[30,1.5,427.5],[15,.5,182.5]].forEach(([d,h,w])=>t("ambulance "+d+" km "+h+" h","ambulance",{distance:d,escort:h>0,hours:h},w));
+ const a={distance:20},e={distance:20,escort:true,hours:1};
+ t("A rate 10","ambulance",a,200,c=>c.ambulance.p.all.rate=10);
+ t("B escort 150","ambulance",e,310,c=>c.escort.rate=150);
+ t("C band price","hotel",{distance:10},275,c=>c.hotel.bands[0].work=275);
+ t("D threshold","hotel",{distance:18},250,c=>c.hotel.bands[0].max=20);
+ t("E base+excess","hotel",a,280,c=>{c.hotel.method="baseExcess";c.hotel.p.work={fee:null,base:250,included:15,rate:6}});
+ t("F one-way doubled","ambulance",{distance:10},160,c=>c.ambulance.inputMode="oneWay");
+ return out}
+
+/* ===== 6. STORAGE ===== */
+const KEY="clinicFeeCalculator.pricingConfig.v1";let active=structuredClone(DEFAULTS),warning="";
+try{const s=localStorage.getItem(KEY);if(s){const c=JSON.parse(s);if(validate(c).length)warning="Saved settings were invalid, so defaults are in use.";else active=c}}catch(x){warning="Saved settings could not be read, so defaults are in use. Export your settings to keep a copy."}
+
+/* ===== 7. INTERFACE ===== */
+const state={hotel:{distance:"",time:"work"},ambulance:{distance:"",escort:false,hours:""}};let view="hotel",draft=null,note="";
+const $=id=>document.getElementById(id);
+function h(tag,attrs={},...kids){const el=document.createElement(tag);for(const[k,v]of Object.entries(attrs))k.startsWith("on")?el[k]=v:k in el?el[k]=v:el.setAttribute(k,v);el.append(...kids.filter(x=>x!==null&&x!==false));return el}
+const btn=(text,onclick,cls="")=>h("button",{type:"button",className:cls,onclick},text);
+const field=(label,el)=>h("label",{},label,el);
+const select=(value,opts,onchange)=>{const s=h("select",{onchange:e=>onchange(e.target.value)},...Object.entries(opts).map(([k,t])=>h("option",{value:k},t)));s.value=value;return s};
+const dirty=()=>draft&&JSON.stringify(draft)!==JSON.stringify(active);
+onbeforeunload=e=>{if(dirty())e.preventDefault()};
+function go(to){if(to===view)return;if(dirty()&&!confirm("Discard unsaved pricing changes?"))return;view=to;draft=to==="settings"?structuredClone(active):null;note="";render()}
+function render(){$("nav").replaceChildren(...[["hotel","Hotel visit"],["ambulance","Ambulance transfer"],["settings","Pricing settings"]].map(([k,t])=>btn(t,()=>go(k),view===k?"on":"")));
+ $("app").replaceChildren(...[warning&&h("p",{className:"err"},warning),note&&h("p",{className:"ok"},note),view==="settings"?settings():calculator(view)].filter(Boolean));$("print").textContent=""}
+
+function calculator(s){const i=state[s],v=active[s],out=h("section",{className:"result","aria-live":"polite"});
+ const update=()=>{const r=calculate(s,i,active);$("print").textContent="";
+  if(r.error!==undefined)return out.replaceChildren(h("p",{className:r.error?"err":"mute"},r.error||"Enter the required details to calculate an estimate."));
+  const m=n=>money(n,r.currency),text=summary(r,active),area=h("textarea",{readOnly:true,value:text});$("print").textContent=text;
+  out.replaceChildren(h("h2",{},"Estimated total"),h("div",{className:"total"},m(r.total)),
+   h("p",{},r.billable+" km billed ("+BASES[v.basis].toLowerCase()+"), "+METHODS[r.method].label.toLowerCase()+(s==="hotel"?". Doctor fee included.":".")),
+   ...r.lines.map(l=>h("p",{},h("b",{},l[0]+": "+m(l[1])),h("br"),h("small",{},l[2]))),
+   h("div",{className:"tabs"},btn("Copy summary",e=>{const b=e.target,fail=()=>{area.closest("details").open=true;area.select();b.textContent="Press Ctrl/⌘+C"};navigator.clipboard?navigator.clipboard.writeText(text).then(()=>b.textContent="Copied",fail):fail()},"primary"),btn("Print summary",()=>print())),
+   h("details",{},h("summary",{},"Quotation summary"),area))};
+ const num=(key,label)=>field(label,h("input",{type:"number",min:0,step:"any",value:i[key],oninput:e=>{i[key]=e.target.validity.badInput?"invalid":e.target.value;update()}}));
+ const form=h("section",{},h("h2",{},SERVICES[s].name),h("small",{},"From "+active.origin),
+  num("distance",BASES[v.inputMode]+" distance (km)"),h("small",{},"Enter the total "+BASES[v.inputMode].toLowerCase()+" driving distance in kilometres."),
+  s==="hotel"?h("div",{},...Object.entries(SERVICES.hotel.cats).map(([k,t])=>h("label",{},h("input",{type:"radio",name:"time",checked:i.time===k,onchange:()=>{i.time=k;update()}})," "+t))):null,
+  s==="ambulance"&&active.escort.enabled?field("Include doctor escort ",h("input",{type:"checkbox",checked:i.escort,onchange:e=>{i.escort=e.target.checked;render()}})):null,
+  s==="ambulance"&&active.escort.enabled&&i.escort?num("hours","Doctor escort duration (hours, including travel time)"):null,
+  h("p",{},btn("Reset",()=>{state[s]=s==="hotel"?{distance:"",time:"work"}:{distance:"",escort:false,hours:""};render()})));
+ update();
+ return h("div",{},h("div",{className:"grid"},form,out),h("section",{},h("h2",{},"Additional pricing references"),...active.references.map(r=>h("p",{},r.label+": "+r.value+(r.note?" ("+r.note+")":""))),h("small",{},"Reference figures only. Confirm applicable conditions before quoting. They are not part of any total.")))}
+
+/* ===== 8. SETTINGS (edits a draft; applied only on Save) ===== */
+function apply(c,msg){c=structuredClone(c);for(const s in SERVICES)if(c[s].basis!==active[s].basis||c[s].inputMode!==active[s].inputMode)state[s].distance="";
+ active=c;warning="";try{localStorage.setItem(KEY,JSON.stringify(c))}catch(x){warning="This browser did not store the settings. They last for this session only; export them to keep a copy."}
+ draft=structuredClone(c);note=msg;render()}
+function settings(){const d=draft,status=h("div",{"aria-live":"polite"}),save=btn("Save changes",()=>{d.updated=new Date().toISOString();apply(d,"Pricing saved.")},"primary");
+ const check=()=>{const errs=validate(d);save.disabled=!!errs.length;status.replaceChildren(...errs.map(x=>h("p",{className:"err"},x)));
+  if(!errs.length)for(const s in SERVICES){const r=calculate(s,{distance:20,time:"work"},d);status.append(h("p",{},"Preview, "+SERVICES[s].name+" with 20 km entered: "+money(r.total,d.currency)+" ("+r.lines[0][2]+")"))}};
+ const text=(o,k,label)=>field(label,h("input",{value:o[k],oninput:e=>{o[k]=e.target.value;check()}}));
+ const numIn=(o,k,label)=>h("input",{type:"number",min:0,step:"any",value:o[k]??"","aria-label":label,oninput:e=>{o[k]=e.target.value===""?null:Number(e.target.value);check()}});
+ const service=s=>{const v=d[s],S=SERVICES[s],set=k=>x=>{v[k]=x;render()};
+  const box=h("section",{},h("h2",{},S.name+" pricing"),field("Pricing method",select(v.method,Object.fromEntries(Object.entries(METHODS).map(([k,m])=>[k,m.label])),set("method"))),
+   h("small",{},METHODS[v.method].formula+(s==="hotel"?". Doctor fee included in the price.":".")),
+   field("Staff enter",select(v.inputMode,BASES,set("inputMode"))),field("Bill by",select(v.basis,BASES,set("basis"))));
+  if(v.method==="distanceBands")box.append(h("table",{},h("tr",{},...["Over (km)","Up to (km)",...Object.values(S.cats),""].map(t=>h("th",{},t))),
+    ...v.bands.map((b,n)=>h("tr",{},h("td",{},String(n?v.bands[n-1].max??"?":0)),h("td",{},h("input",{type:"number",step:"any",value:b.max??"",placeholder:"No limit","aria-label":"Upper limit",onchange:e=>{b.max=e.target.value===""?null:Number(e.target.value);render()}})),
+     ...Object.keys(S.cats).map(k=>h("td",{},numIn(b,k,S.cats[k]))),h("td",{},btn("Remove",()=>{v.bands.splice(n,1);render()}))))),
+    btn("Add band",()=>{v.bands.push({max:null,...Object.fromEntries(Object.keys(S.cats).map(k=>[k,null]))});render()}));
+  else for(const k in S.cats)for(const f of METHODS[v.method].fields)box.append(field(FIELDS[f]+" ("+S.cats[k]+")",numIn(v.p[k],f,FIELDS[f])));
+  return box};
+ const file=h("input",{type:"file",accept:".json",onchange:async e=>{try{const c=JSON.parse(await e.target.files[0].text()),errs=validate(c);
+   if(errs.length)return alert("Import rejected:\n"+errs.join("\n"));
+   const m=Object.keys(SERVICES).map(s=>SERVICES[s].name+": "+METHODS[c[s].method].label).join("\n");
+   if(confirm("Replace active pricing?\nOrigin: "+c.origin+"\nCurrency: "+c.currency+"\n"+m+"\nEscort rate: "+c.escort.rate+"\nUpdated: "+c.updated))apply(c,"Configuration imported.")}catch(x){alert("Import rejected: not a valid JSON file.")}e.target.value=""}});
+ const root=h("div",{},h("section",{},h("h2",{},"General"),text(d,"origin","Clinic origin"),text(d,"currency","Currency code (changes the label only, no conversion)")),
+  h("div",{className:"grid"},service("hotel"),service("ambulance")),
+  h("section",{},h("h2",{},"Doctor escort"),field("Available ",h("input",{type:"checkbox",checked:d.escort.enabled,onchange:e=>{d.escort.enabled=e.target.checked;check()}})),field("Rate per hour",numIn(d.escort,"rate","Rate per hour"))),
+  h("section",{},h("h2",{},"Additional pricing references"),...d.references.map((r,n)=>h("div",{className:"tabs"},...["label","value","note"].map(k=>h("input",{value:r[k],placeholder:k,"aria-label":k,oninput:e=>{r[k]=e.target.value;check()}})),btn("Remove",()=>{d.references.splice(n,1);render()}))),h("p",{},btn("Add reference",()=>{d.references.push({label:"",value:"",note:""});render()}))),
+  h("section",{},status,h("div",{className:"tabs"},save,btn("Cancel changes",()=>{draft=structuredClone(active);render()}))),
+  h("section",{},h("h2",{},"Configuration management"),h("div",{className:"tabs"},
+   btn("Export active settings",()=>{const a=h("a",{href:URL.createObjectURL(new Blob([JSON.stringify(active,null,2)],{type:"application/json"})),download:"clinic-pricing-config.json"});a.click()}),
+   btn("Restore default pricing",()=>{if(confirm("Replace all active pricing settings with the built-in defaults?"))apply(DEFAULTS,"Default pricing restored.")})),
+   field("Import settings file",file),h("details",{},h("summary",{},"Developer: self-tests"),h("pre",{},selfTest().join("\n")))));
+ check();return root}
+render();
+</script></body></html>
